@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build the Blood program with `./build.sh` before using this launcher.
 base=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-if [ -n "${AUTOJUMP_BLOOD_BIN:-}" ]; then
-    exec "$AUTOJUMP_BLOOD_BIN" "$@"
+if [ -n "${AUTOJUMP_BIN:-}" ]; then
+    exec "$AUTOJUMP_BIN" "$@"
 fi
 if [ -x "$base/build/autojump" ]; then
     exec "$base/build/autojump" "$@"
