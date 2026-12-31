@@ -234,26 +234,100 @@ test "utility upstream cases" {
     assert take(2, ["a", "b", "c"]).len() == 2
 }
 
+const BACKUP_THRESHOLD: i64 = 24 * 60 * 60
+const BACKUP_THRESHOLD_NS: i64 = BACKUP_THRESHOLD * 1_000_000_000
+
 pub struct Config { pub data_path: str, pub backup_path: str }
 
+fn user_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+}
+
 pub fn set_defaults() -> Config needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+    let home = user_home()
     let data_home = if std.os.target() == .Windows { std.sys.Env.var("APPDATA") ?? std.path.join(home, "AppData/Roaming") } else if std.os.target() == .MacOs { std.path.join(home, "Library") } else { std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share") }
     let dir = std.path.join(data_home, "autojump")
     Config { data_path: std.path.join(dir, "autojump.txt"), backup_path: std.path.join(dir, "autojump.txt.bak") }
 }
 
-pub fn load(config: Config) -> Vec<Entry> needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(config.data_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return load_backup(config) }
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+fn move_file(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_windows() && (std.sys.Fs.exists(dst.clone()) catch { std.sys.IoError { .. } => false }) {
+        std.sys.Fs.remove(dst.clone())?
+    }
+    std.sys.Fs.rename(src.clone(), dst.clone()) catch {
+        std.sys.IoError { .. } => {
+            let _ = std.sys.Fs.copy_file(src.clone(), dst)?
+            std.sys.Fs.remove(src)?
+        }
+    }
+}
+
+fn migrate_xdg_data(config: Config, home: str) needs { std.sys.Fs } {
+    let xdg_data_home = std.path.join(home, ".local/share")
+    let xdg_aj_home = std.path.join(xdg_data_home.clone(), "autojump")
+    let legacy_data = std.path.join(xdg_aj_home.clone(), "autojump.txt")
+    let legacy_backup = std.path.join(xdg_aj_home.clone(), "autojump.txt.bak")
+
+    let has_data = std.sys.Fs.exists(legacy_data.clone()) catch { std.sys.IoError { .. } => false }
+    let has_backup = std.sys.Fs.exists(legacy_backup.clone()) catch { std.sys.IoError { .. } => false }
+
+    if has_data {
+        let data_dir = std.path.parent(config.data_path.clone()) catch { std.NotFound { .. } => "." }
+        std.sys.Fs.make_dir_all(data_dir) catch { std.sys.IoError { .. } => return }
+        move_file(legacy_data, config.data_path.clone()) catch { std.sys.IoError { .. } => return }
+    }
+    if has_backup {
+        let backup_dir = std.path.parent(config.backup_path.clone()) catch { std.NotFound { .. } => "." }
+        std.sys.Fs.make_dir_all(backup_dir) catch { std.sys.IoError { .. } => return }
+        move_file(legacy_backup, config.backup_path.clone()) catch { std.sys.IoError { .. } => return }
+    }
+
+    let _ = std.sys.Fs.remove_tree(xdg_aj_home) catch { std.sys.IoError { .. } => () }
+    let remaining = std.sys.Fs.list(xdg_data_home.clone()) catch { std.sys.IoError { .. } => return }
+    if remaining.len() == 0 {
+        let _ = std.sys.Fs.remove_tree(xdg_data_home) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+pub fn migrate_osx_xdg_data(config: Config) needs { std.sys.Fs, std.sys.Env } {
+    assert is_osx()
+    migrate_xdg_data(config, user_home())
+}
+
+fn path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+fn load_with_home(config: Config, home: str) -> Vec<Entry> needs { std.sys.Fs } {
+    if is_osx() {
+        let xdg_aj_home = std.path.join(home.clone(), ".local/share/autojump")
+        if is_dir(xdg_aj_home) {
+            migrate_xdg_data(config.clone(), home.clone())
+        }
+    }
+    if !path_exists_follow(config.data_path.clone()) {
+        return Vec.new<Entry>()
+    }
+    let raw = std.sys.Fs.read_text(config.data_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => return load_backup_with_home(config, home) }
     parse_database(raw)
 }
 
-fn load_backup(config: Config) -> Vec<Entry> needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(config.backup_path) catch { std.sys.IoError { .. } => false }) { return Vec.new<Entry>() }
-    let raw = std.sys.Fs.read_text(config.backup_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return Vec.new<Entry>() }
-    let data = parse_database(raw)
-    let _ = std.sys.write_text(config.data_path, serialize_database(data.view_of())) catch { std.sys.IoError { .. } => () }
-    data
+pub fn load(config: Config) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
+    load_with_home(config, user_home())
+}
+
+fn load_backup_with_home(config: Config, home: str) -> Vec<Entry> needs { std.sys.Fs } {
+    if !path_exists_follow(config.backup_path.clone()) {
+        return Vec.new<Entry>()
+    }
+    move_file(config.backup_path.clone(), config.data_path.clone()) catch { std.sys.IoError { .. } => return Vec.new<Entry>() }
+    load_with_home(config, home)
 }
 
 pub fn parse_database(raw: str) -> Vec<Entry> {
@@ -278,11 +352,27 @@ pub fn serialize_database(data: [Entry]) -> str {
     out
 }
 
-pub fn save(config: Config, data: [Entry]) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn should_refresh_backup(backup_path: str, now_ns: i64) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(backup_path)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        std.sys.IoError { .. } => return false,
+    }
+    std.i64.saturating_sub(now_ns, st.modified.ns) > BACKUP_THRESHOLD_NS
+}
+
+pub fn save(config: Config, data: [Entry]) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.path.parent(config.data_path) catch { std.NotFound { .. } => "." }
     std.sys.Fs.make_dir_all(dir)?
     std.sys.Fs.write_atomic(config.data_path, std.bytes.of_str(serialize_database(data)))?
-    let _ = std.sys.Fs.copy_file(config.data_path, config.backup_path) catch { std.sys.IoError { .. } => 0u64 }
+    if should_refresh_backup(config.backup_path, std.sys.Clock.wall().ns) {
+        let _ = std.sys.Fs.copy_file(config.data_path.clone(), config.backup_path.clone()) catch {
+            std.sys.IoError { .. } => {
+                let target = std.sys.Fs.resolve(config.backup_path.clone()) catch { std.sys.IoError { .. } => return }
+                let _ = std.sys.Fs.copy_file(config.data_path, target) catch { std.sys.IoError { .. } => 0u64 }
+                0u64
+            }
+        }
+    }
 }
 
 pub fn add_entry(move data: Vec<Entry>, path: str, weight: f64) -> (Vec<Entry>, Entry) needs { std.sys.Env } {
@@ -575,7 +665,7 @@ fn parse_cli(args: [str]) -> CliParse {
     .Args(parsed)
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let args = std.os.args()
     let parsed = match parse_cli(args.view_of()) {
         .Args(options) => options,
@@ -594,7 +684,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc 
         std.sys.Stdio.write_out("usage: autojump [-h] [-a DIRECTORY] [-i [WEIGHT]] [-d [WEIGHT]] [--complete]\n                [--purge] [-s] [-v]\n                [DIRECTORY [DIRECTORY ...]]\n\nAutomatically jump to directory passed as an argument.\n\npositional arguments:\n  DIRECTORY             directory to jump to\n\noptional arguments:\n  -h, --help            show this help message and exit\n  -a DIRECTORY, --add DIRECTORY\n                        add path\n  -i [WEIGHT], --increase [WEIGHT]\n                        increase current directory weight\n  -d [WEIGHT], --decrease [WEIGHT]\n                        decrease current directory weight\n  --complete            used for tab completion\n  --purge               remove non-existent paths from database\n  -s, --stat            show database entries and their key weights\n  -v, --version         show version information\n\nPlease see autojump(1) man pages for full documentation.\n")?
         return 0
     }
-    if parsed.version { std.sys.Stdio.write_out("autojump v22.5.4\n")?; return 0 }
+    if parsed.version { std.sys.Stdio.write_out("autojump v22.5.5\n")?; return 0 }
     let sourced = std.sys.Env.var("AUTOJUMP_SOURCED") ?? ""
     if sourced != "1" && std.os.target() != .Windows {
         std.sys.Stdio.write_out("Please source the correct autojump file in your shell's\nstartup file. For more information, please reinstall autojump\nand read the post installation instructions.\n")?
@@ -796,6 +886,222 @@ test "CLI parser handles option values and abbreviations" {
             assert options.directories[1] == "-literal"
         }
         .Error(_) => assert false
+    }
+}
+
+fn temp_test_dir(label: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/tmp/autojump-blood-test-${label}"
+    let _ = std.sys.Fs.remove_tree(dir.clone()) catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+test "migrate xdg data moves both files and removes empty share dir" {
+    provide { std.sys.SystemFs } {
+        let home = temp_test_dir("migrate-empty") catch { std.sys.IoError { .. } => { assert false; return } }
+        let xdg_share = std.path.join(home.clone(), ".local/share")
+        let xdg_aj = std.path.join(xdg_share.clone(), "autojump")
+        let lib_aj = std.path.join(home.clone(), "Library/autojump")
+        let cfg = Config {
+            data_path: std.path.join(lib_aj.clone(), "autojump.txt"),
+            backup_path: std.path.join(lib_aj.clone(), "autojump.txt.bak"),
+        }
+        std.sys.Fs.make_dir_all(xdg_aj.clone()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(std.path.join(xdg_aj.clone(), "autojump.txt"), "10.0\t/old/path\n") catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(std.path.join(xdg_aj.clone(), "autojump.txt.bak"), "5.0\t/old/backup\n") catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(std.path.join(xdg_aj.clone(), "extra.tmp"), "stale") catch { std.sys.IoError { .. } => assert false }
+
+        migrate_xdg_data(cfg.clone(), home.clone())
+
+        assert (std.sys.Fs.read_text(cfg.data_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == "10.0\t/old/path\n"
+        assert (std.sys.Fs.read_text(cfg.backup_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == "5.0\t/old/backup\n"
+        assert !(std.sys.Fs.exists(xdg_aj) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(xdg_share) catch { std.sys.IoError { .. } => true })
+
+        let _ = std.sys.Fs.remove_tree(home) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "migrate xdg data keeps non-empty share dir including dotfiles" {
+    provide { std.sys.SystemFs } {
+        let home = temp_test_dir("migrate-nonempty") catch { std.sys.IoError { .. } => { assert false; return } }
+        let xdg_share = std.path.join(home.clone(), ".local/share")
+        let xdg_aj = std.path.join(xdg_share.clone(), "autojump")
+        let keep_file = std.path.join(xdg_share.clone(), ".keep")
+        let lib_aj = std.path.join(home.clone(), "Library/autojump")
+        let cfg = Config {
+            data_path: std.path.join(lib_aj.clone(), "autojump.txt"),
+            backup_path: std.path.join(lib_aj.clone(), "autojump.txt.bak"),
+        }
+        std.sys.Fs.make_dir_all(xdg_aj.clone()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(keep_file.clone(), "keep") catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(std.path.join(xdg_aj.clone(), "autojump.txt"), "12.0\t/kept/share\n") catch { std.sys.IoError { .. } => assert false }
+
+        migrate_xdg_data(cfg.clone(), home.clone())
+
+        assert (std.sys.Fs.read_text(cfg.data_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == "12.0\t/kept/share\n"
+        assert !(std.sys.Fs.exists(cfg.backup_path.clone()) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(xdg_aj) catch { std.sys.IoError { .. } => true })
+        assert (std.sys.Fs.exists(xdg_share) catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists(keep_file) catch { std.sys.IoError { .. } => false })
+
+        let _ = std.sys.Fs.remove_tree(home) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "migrate xdg data cleans up empty legacy dir without creating target dir" {
+    provide { std.sys.SystemFs } {
+        let home = temp_test_dir("migrate-empty-aj") catch { std.sys.IoError { .. } => { assert false; return } }
+        let xdg_share = std.path.join(home.clone(), ".local/share")
+        let xdg_aj = std.path.join(xdg_share.clone(), "autojump")
+        let lib_aj = std.path.join(home.clone(), "Library/autojump")
+        let cfg = Config {
+            data_path: std.path.join(lib_aj.clone(), "autojump.txt"),
+            backup_path: std.path.join(lib_aj.clone(), "autojump.txt.bak"),
+        }
+        std.sys.Fs.make_dir_all(xdg_aj.clone()) catch { std.sys.IoError { .. } => assert false }
+
+        migrate_xdg_data(cfg, home.clone())
+
+        assert !(std.sys.Fs.exists(xdg_aj) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(xdg_share) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(lib_aj) catch { std.sys.IoError { .. } => true })
+
+        let _ = std.sys.Fs.remove_tree(home) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "migrate xdg data moves backup-only legacy dir" {
+    provide { std.sys.SystemFs } {
+        let home = temp_test_dir("migrate-bak-only") catch { std.sys.IoError { .. } => { assert false; return } }
+        let xdg_share = std.path.join(home.clone(), ".local/share")
+        let xdg_aj = std.path.join(xdg_share.clone(), "autojump")
+        let lib_aj = std.path.join(home.clone(), "Library/autojump")
+        let cfg = Config {
+            data_path: std.path.join(lib_aj.clone(), "autojump.txt"),
+            backup_path: std.path.join(lib_aj.clone(), "autojump.txt.bak"),
+        }
+        std.sys.Fs.make_dir_all(xdg_aj.clone()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(std.path.join(xdg_aj.clone(), "autojump.txt.bak"), "7.5\t/only/bak\n") catch { std.sys.IoError { .. } => assert false }
+
+        migrate_xdg_data(cfg.clone(), home.clone())
+
+        assert !(std.sys.Fs.exists(cfg.data_path) catch { std.sys.IoError { .. } => true })
+        assert (std.sys.Fs.read_text(cfg.backup_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == "7.5\t/only/bak\n"
+        assert !(std.sys.Fs.exists(xdg_aj) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(xdg_share) catch { std.sys.IoError { .. } => true })
+
+        let _ = std.sys.Fs.remove_tree(home) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "backup age policy matches 24 hour threshold" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = temp_test_dir("backup-age") catch { std.sys.IoError { .. } => { assert false; return } }
+        let cfg = Config {
+            data_path: std.path.join(dir.clone(), "autojump.txt"),
+            backup_path: std.path.join(dir.clone(), "autojump.txt.bak"),
+        }
+
+        let first_db = Vec.new<Entry>()
+        first_db.push(Entry { path: "/first", weight: 10.0 })
+        save(cfg.clone(), first_db.view_of()) catch { std.sys.IoError { .. } => assert false }
+        let first_text = serialize_database(first_db.view_of())
+        assert (std.sys.Fs.read_text(cfg.data_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == first_text
+        assert (std.sys.Fs.read_text(cfg.backup_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == first_text
+
+        let second_db = Vec.new<Entry>()
+        second_db.push(Entry { path: "/second", weight: 20.0 })
+        save(cfg.clone(), second_db.view_of()) catch { std.sys.IoError { .. } => assert false }
+        let second_text = serialize_database(second_db.view_of())
+        assert (std.sys.Fs.read_text(cfg.data_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == second_text
+        assert (std.sys.Fs.read_text(cfg.backup_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == first_text
+
+        let st = std.sys.Fs.stat(cfg.backup_path.clone()) catch { std.sys.IoError { .. } => { assert false; return } }
+        assert !should_refresh_backup(cfg.backup_path.clone(), st.modified.ns + BACKUP_THRESHOLD_NS)
+        assert should_refresh_backup(cfg.backup_path.clone(), st.modified.ns + BACKUP_THRESHOLD_NS + 1)
+        assert !should_refresh_backup(cfg.backup_path.clone(), st.modified.ns - 1_000_000_000)
+
+        let now_ns = std.sys.Clock.wall().ns
+        let under_24h = std.time.Timestamp { ns: now_ns - (BACKUP_THRESHOLD_NS - 3_600_000_000_000) }
+        std.sys.Fs.set_times(cfg.backup_path.clone(), .Omit, .At { value: under_24h }) catch { std.sys.IoError { .. } => assert false }
+        save(cfg.clone(), second_db.view_of()) catch { std.sys.IoError { .. } => assert false }
+        assert (std.sys.Fs.read_text(cfg.backup_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == first_text
+
+        let over_24h = std.time.Timestamp { ns: now_ns - (BACKUP_THRESHOLD_NS + 1_000_000_000) }
+        std.sys.Fs.set_times(cfg.backup_path.clone(), .Omit, .At { value: over_24h }) catch { std.sys.IoError { .. } => assert false }
+        let third_db = Vec.new<Entry>()
+        third_db.push(Entry { path: "/third", weight: 30.0 })
+        save(cfg.clone(), third_db.view_of()) catch { std.sys.IoError { .. } => assert false }
+        let third_text = serialize_database(third_db.view_of())
+        assert (std.sys.Fs.read_text(cfg.data_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == third_text
+        assert (std.sys.Fs.read_text(cfg.backup_path.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == third_text
+
+        let _ = std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "load returns empty when data file is missing even if backup exists" {
+    provide { std.sys.SystemFs } {
+        let dir = temp_test_dir("load-missing-data") catch { std.sys.IoError { .. } => { assert false; return } }
+        let cfg = Config {
+            data_path: std.path.join(dir.clone(), "autojump.txt"),
+            backup_path: std.path.join(dir.clone(), "autojump.txt.bak"),
+        }
+        std.sys.write_text(cfg.backup_path.clone(), "10.0\t/from/bak\n") catch { std.sys.IoError { .. } => assert false }
+
+        let entries = load_with_home(cfg.clone(), dir.clone())
+        assert entries.len() == 0
+        assert !(std.sys.Fs.exists(cfg.data_path) catch { std.sys.IoError { .. } => true })
+        assert (std.sys.Fs.read_text(cfg.backup_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == "10.0\t/from/bak\n"
+
+        let _ = std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "load moves backup into data path when data file is unreadable" {
+    provide { std.sys.SystemFs } {
+        let dir = temp_test_dir("load-corrupt-data") catch { std.sys.IoError { .. } => { assert false; return } }
+        let cfg = Config {
+            data_path: std.path.join(dir.clone(), "autojump.txt"),
+            backup_path: std.path.join(dir.clone(), "autojump.txt.bak"),
+        }
+        let bad = Vec.new<u8>()
+        bad.push(0xFFu8)
+        bad.push(0xFEu8)
+        std.sys.Fs.write(cfg.data_path.clone(), bad) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(cfg.backup_path.clone(), "12.5\t/recovered\n") catch { std.sys.IoError { .. } => assert false }
+
+        let entries = load_with_home(cfg.clone(), dir.clone())
+        assert entries.len() == 1
+        assert entries[0].path == "/recovered"
+        assert entries[0].weight == 12.5
+        assert !(std.sys.Fs.exists(cfg.backup_path) catch { std.sys.IoError { .. } => true })
+        assert (std.sys.Fs.read_text(cfg.data_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) == "12.5\t/recovered\n"
+
+        let _ = std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "load returns empty when both data and backup are unreadable" {
+    provide { std.sys.SystemFs } {
+        let dir = temp_test_dir("load-both-corrupt") catch { std.sys.IoError { .. } => { assert false; return } }
+        let cfg = Config {
+            data_path: std.path.join(dir.clone(), "autojump.txt"),
+            backup_path: std.path.join(dir.clone(), "autojump.txt.bak"),
+        }
+        let bad1 = Vec.new<u8>()
+        bad1.push(0xFFu8)
+        let bad2 = Vec.new<u8>()
+        bad2.push(0xFEu8)
+        std.sys.Fs.write(cfg.data_path.clone(), bad1) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.write(cfg.backup_path.clone(), bad2) catch { std.sys.IoError { .. } => assert false }
+
+        let entries = load_with_home(cfg.clone(), dir.clone())
+        assert entries.len() == 0
+        assert !(std.sys.Fs.exists(cfg.backup_path) catch { std.sys.IoError { .. } => true })
+
+        let _ = std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => () }
     }
 }
 
