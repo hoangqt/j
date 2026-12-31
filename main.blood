@@ -594,7 +594,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc 
         std.sys.Stdio.write_out("usage: autojump [-h] [-a DIRECTORY] [-i [WEIGHT]] [-d [WEIGHT]] [--complete]\n                [--purge] [-s] [-v]\n                [DIRECTORY [DIRECTORY ...]]\n\nAutomatically jump to directory passed as an argument.\n\npositional arguments:\n  DIRECTORY             directory to jump to\n\noptional arguments:\n  -h, --help            show this help message and exit\n  -a DIRECTORY, --add DIRECTORY\n                        add path\n  -i [WEIGHT], --increase [WEIGHT]\n                        increase current directory weight\n  -d [WEIGHT], --decrease [WEIGHT]\n                        decrease current directory weight\n  --complete            used for tab completion\n  --purge               remove non-existent paths from database\n  -s, --stat            show database entries and their key weights\n  -v, --version         show version information\n\nPlease see autojump(1) man pages for full documentation.\n")?
         return 0
     }
-    if parsed.version { std.sys.Stdio.write_out("autojump v22.5.3\n")?; return 0 }
+    if parsed.version { std.sys.Stdio.write_out("autojump v22.5.4\n")?; return 0 }
     let sourced = std.sys.Env.var("AUTOJUMP_SOURCED") ?? ""
     if sourced != "1" && std.os.target() != .Windows {
         std.sys.Stdio.write_out("Please source the correct autojump file in your shell's\nstartup file. For more information, please reinstall autojump\nand read the post installation instructions.\n")?
