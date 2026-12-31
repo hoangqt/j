@@ -12,8 +12,8 @@ blood test
 
 ## Installation
 
-Paste this into coding agent.
+Invoke the `autojump` skill in your coding agent with:
 
 ```text
-Install autojump for zsh.
+Run the autojump skill to install autojump for my default shell.
 ```

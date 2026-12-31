@@ -1,22 +1,31 @@
 ---
 name: autojump
 description: Build and install this Blood autojump checkout, configure the user's shell integration, and verify that autojump and the shell functions work.
+disable-model-invocation: true
 ---
 
 # Install autojump
 
-Use this skill for requests to install or configure the autojump implementation in this repository. Read the repository's `README.md` installation section first and honor the requested shell and install location. If the user does not specify them, detect the current platform and shell and prefer the repository-local `bin/` setup.
+Install autojump from the `j` repository. Follow `README.md` and the user's shell and location choices. Defaults: the user's default shell and `$HOME/.local/bin`.
 
 ## Install
 
-1. Confirm the checkout root, inspect the current shell startup file and PATH, and check whether autojump is already installed. Keep unrelated shell configuration intact and avoid adding duplicate PATH or source lines.
-2. Build the Blood executable from the checkout root with `./build.sh`. The build produces `build/autojump`; `bin/autojump` is a launcher, not the compiled program.
-3. Configure the requested shell using the matching integration file in `bin/`. Put the launcher directory on PATH before sourcing the integration. Source the integration in the shell startup file so its functions and hooks stay in the current shell; do not execute the integration as a child command.
-4. For a copied launcher in a system directory such as `/usr/local/bin`, account for its relative lookup: it will not find this checkout's `build/autojump` from that location. Either set and export `AUTOJUMP_BIN` to the compiled executable's path or use a launcher inside the checkout. Keep the compiled executable at a stable path.
-5. When system directories require elevated permissions, use the user's requested installation method. Do not overwrite an existing installation without inspecting it and preserving a recoverable copy when the user requested replacement.
+1. Inspect the checkout, shell startup file, PATH, and existing installation. Clone `git@github.com:hoangqt/j.git` if needed.
+2. From the checkout root, run `./build.sh`.
+3. Copy `build/autojump` to `$HOME/.local/bin/autojump`. Copy the matching integration from `bin/` to `$HOME/.local/bin/autojump.<shell>` (for example, `bin/autojump.zsh`).
+4. Add the install directory to PATH before sourcing the integration in the default shell's startup file. For zsh:
+
+   ```sh
+   # autojump
+   export PATH="$HOME/.local/bin:$PATH"
+   source "$HOME/.local/bin/autojump.zsh"
+   ```
+
+   Keep existing configuration intact and avoid duplicate autojump lines. Source the integration in the current shell.
+5. Inspect an existing installation before replacing it; keep a backup when replacement is requested.
 
 ## Verify
 
-Open a fresh shell or start a clean shell process that sources the selected integration. Confirm that `autojump --version` succeeds, `AUTOJUMP_SOURCED` is `1`, and the shell function `j` is defined. For an actual jump check, use a temporary HOME and temporary directory: add the directory with `autojump --add`, invoke `j` with a matching query, and confirm the shell's resulting working directory. Avoid modifying the user's normal autojump database during this check.
+In a fresh shell, confirm `autojump --version`, `AUTOJUMP_SOURCED=1`, and that `j` is defined. With a temporary HOME, add a test directory using `autojump --add`, run `j` with a matching query, and confirm the working directory.
 
-If a check fails, inspect the launcher path, PATH order, exported `AUTOJUMP_BIN`, and whether the integration was sourced. Fix the installation and rerun the affected checks. Report the installed paths and observed verification results clearly.
+If verification fails, check the executable path, PATH order, and integration sourcing, then fix and retry. Report installed paths and results.
