@@ -1,0 +1,841 @@
+namespace autojump
+
+@derive(Eq)
+pub struct Entry { pub path: str, pub weight: f64 }
+
+pub fn first(xs: [str]) -> Option<str> {
+    if xs.len() == 0 { .None } else { .Some(xs[0].clone()) }
+}
+
+pub fn second(xs: [str]) -> Option<str> {
+    if xs.len() < 2 { .None } else { .Some(xs[1].clone()) }
+}
+
+pub fn last(xs: [str]) -> Option<str> {
+    if xs.len() == 0 { .None } else { .Some(xs[xs.len() - 1].clone()) }
+}
+
+pub fn take(n: u64, xs: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let count = std.num.min(n, xs.len())
+    for i in 0..count { out.push(xs[i].clone()) }
+    out
+}
+
+pub fn has_uppercase(s: str) -> bool {
+    for c in s.chars() { if c >= 65 && c <= 90 { return true } }
+    false
+}
+
+pub fn detect_smartcase(needles: [str]) -> bool {
+    for needle in needles { if has_uppercase(needle) { return false } }
+    true
+}
+
+pub fn sanitize(directories: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for path in directories {
+        if path == "/" { out.push(path.clone()) } else {
+            let end = path.len()
+            while end > 0 && path.byte(end - 1) == 47 { end -= 1 }
+            out.push(path[0..end].clone())
+        }
+    }
+    out
+}
+
+pub fn in_bash(shell: str) -> bool { shell.contains("bash") }
+
+pub fn surround_quotes(shell: str, s: str) -> str {
+    if shell.contains("bash") && !s.is_empty() { "\"${s}\"" } else { s.clone() }
+}
+
+fn find_idx(s: str, part: str) -> Option<u64> {
+    find_sub(s, part, 0, false)
+}
+
+pub fn get_tab_entry_info(entry: str, separator: str) -> (Option<str>, Option<u64>, Option<str>) {
+    let .Some(start) = find_idx(entry, separator) else { return (.None, .None, .None) }
+    let needle = entry[0..start].clone()
+    let index: Option<u64> = .None
+    let path: Option<str> = .None
+    if separator.len() > 0 && entry.len() > separator.len() {
+        for pos in 0..entry.len() - separator.len() {
+            if entry[pos..pos + separator.len()] == separator {
+                let digit_at = pos + separator.len()
+                if digit_at < entry.len() && entry.byte(digit_at) >= 48 && entry.byte(digit_at) <= 57 {
+                    if index.is_none() {
+                        let digit = entry[digit_at..digit_at + 1]
+                        let n = std.num.parse_u64(digit) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                        index = .Some(n)
+                    }
+                    let next_sep = digit_at + 1
+                    if next_sep + separator.len() <= entry.len() && entry[next_sep..next_sep + separator.len()] == separator && path.is_none() {
+                        path = .Some(entry[next_sep + separator.len()..].clone())
+                    }
+                }
+            }
+        }
+    }
+    (.Some(needle), index, path)
+}
+
+fn eq_char(a: u32, b: u32, ignore_case: bool) -> bool {
+    if ignore_case {
+        let aa = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let bb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        aa == bb
+    } else { a == b }
+}
+
+fn find_sub(hay: str, needle: str, from: u64, ignore_case: bool) -> Option<u64> {
+    if needle.len() == 0 { return .Some(from) }
+    if needle.len() > hay.len() || from > hay.len() { return .None }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        let j = 0u64
+        let ok = true
+        while j < needle.len() {
+            if !eq_char(hay.byte(i + j).to_u32(), needle.byte(j).to_u32(), ignore_case) { ok = false; break }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn ordered_match(needles: [str], path: str, ignore_case: bool) -> bool {
+    let pos = 0u64
+    for needle in needles {
+        match find_sub(path, needle, pos, ignore_case) {
+            .Some(i) => pos = i + needle.len(),
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn sample_entries() -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    out.push(Entry { path: "/foo/bar/baz", weight: 10.0 })
+    out.push(Entry { path: "/baz/foo/bar", weight: 10.0 })
+    out.push(Entry { path: "/foo/baz", weight: 10.0 })
+    out.push(Entry { path: "/中/zhong/国/guo", weight: 10.0 })
+    out.push(Entry { path: "/is't/this/a/b*tchin/edge/case?", weight: 10.0 })
+    out.push(Entry { path: "/日/本", weight: 10.0 })
+    out
+}
+
+pub fn match_anywhere(needles: [str], haystack: view [Entry], ignore_case: bool) -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    for entry in haystack { if ordered_match(needles, entry.path, ignore_case) { out.push(entry.clone()) } }
+    out
+}
+
+fn consecutive_match(needles: [str], path: str, ignore_case: bool) -> bool {
+    if needles.len() == 0 { return false }
+    let sep = "/"
+    let parts = path.split(sep)
+    if needles.len() > parts.len() { return false }
+    let start = parts.len() - needles.len()
+    for i in 0..needles.len() {
+        let part = parts[start + i]
+        if find_sub(part, needles[i], 0, ignore_case).is_none() { return false }
+    }
+    true
+}
+
+pub fn match_consecutive(needles: [str], haystack: view [Entry], ignore_case: bool) -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    for entry in haystack { if consecutive_match(needles, entry.path, ignore_case) { out.push(entry.clone()) } }
+    out
+}
+
+pub fn match_fuzzy(needles: [str], haystack: view [Entry], ignore_case: bool, threshold: f64) -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    if needles.len() == 0 { return out }
+    let needle = needles[needles.len() - 1]
+    for entry in haystack {
+        let parts = entry.path.split("/")
+        let end = if parts.len() == 0 { "" } else { parts[parts.len() - 1] }
+        // SequenceMatcher-compatible exact and substring cases; ratio fallback is
+        // implemented with the same matching-block ratio for ordinary ASCII names.
+        let score = similarity(needle, end, ignore_case)
+        if score >= threshold { out.push(entry.clone()) }
+    }
+    out
+}
+
+fn matching_blocks(a: str, b: str, a0: u64, a1: u64, b0: u64, b1: u64, ignore_case: bool) -> u64 {
+    let best = 0u64
+    let best_a = a0
+    let best_b = b0
+    for i in a0..a1 {
+        for j in b0..b1 {
+            let n = 0u64
+            while i + n < a1 && j + n < b1 && eq_char(a.byte(i+n).to_u32(), b.byte(j+n).to_u32(), ignore_case) { n += 1 }
+            if n > best { best = n; best_a = i; best_b = j }
+        }
+    }
+    if best == 0 { return 0 }
+    best + matching_blocks(a, b, a0, best_a, b0, best_b, ignore_case) + matching_blocks(a, b, best_a + best, a1, best_b + best, b1, ignore_case)
+}
+
+fn similarity(a: str, b: str, ignore_case: bool) -> f64 {
+    let al = a.len()
+    let bl = b.len()
+    if al == 0 && bl == 0 { return 1.0 }
+    let matched = matching_blocks(a, b, 0, al, 0, bl, ignore_case)
+    (2.0 * matched.to_f64()) / (al + bl).to_f64()
+}
+
+pub fn add_path(move data: Map<str, f64>, path: str, weight: f64) -> (Map<str, f64>, Entry) {
+    let clean = sanitize([path.clone()])[0].clone()
+    let old = data.lookup(clean.clone()) ?? 0.0
+    let next = std.f64.sqrt(old * old + weight * weight)
+    data.insert(clean.clone(), next)
+    (data, Entry { path: clean, weight: next })
+}
+
+pub fn decrease_path(move data: Map<str, f64>, path: str, weight: f64) -> (Map<str, f64>, Entry) {
+    let clean = sanitize([path.clone()])[0].clone()
+    let old = data.lookup(clean.clone()) ?? 0.0
+    let next = std.num.max(0.0, old - weight)
+    data.insert(clean.clone(), next)
+    (data, Entry { path: clean, weight: next })
+}
+
+
+test "match anywhere upstream cases" {
+    let got = match_anywhere(["foo", "bar"], sample_entries().view_of(), false)
+    assert got.len() == 2
+    assert got[0].path == "/foo/bar/baz"
+    assert got[1].path == "/baz/foo/bar"
+    assert match_anywhere(["bar", "foo"], sample_entries().view_of(), false).len() == 0
+    assert match_anywhere(["bAz", "bAR"], sample_entries().view_of(), true).len() == 1
+    assert match_anywhere(["*", "this"], sample_entries().view_of(), false).len() == 0
+}
+
+test "consecutive upstream cases" {
+    let got = match_consecutive(["bar", "baz"], sample_entries().view_of(), false)
+    assert got.len() == 1 && got[0].path == "/foo/bar/baz"
+    assert match_consecutive(["FoO", "bAR"], sample_entries().view_of(), true)[0].path == "/baz/foo/bar"
+    assert match_consecutive(["国", "guo"], sample_entries().view_of(), false).len() == 1
+}
+
+test "utility upstream cases" {
+    assert has_uppercase("Foo")
+    assert !has_uppercase("foo")
+    assert sanitize(["/foo/bar/", "/"])[0] == "/foo/bar"
+    assert get_tab_entry_info("foo__3__/foo/bar", "__").2 == .Some("/foo/bar")
+    assert get_tab_entry_info("foo__2", "__").1 == .Some(2)
+    assert get_tab_entry_info("gibberish content", "__").0 == .None
+    assert take(2, ["a", "b", "c"]).len() == 2
+}
+
+pub struct Config { pub data_path: str, pub backup_path: str }
+
+pub fn set_defaults() -> Config needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+    let data_home = if std.os.target() == .Windows { std.sys.Env.var("APPDATA") ?? std.path.join(home, "AppData/Roaming") } else if std.os.target() == .MacOs { std.path.join(home, "Library") } else { std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share") }
+    let dir = std.path.join(data_home, "autojump")
+    Config { data_path: std.path.join(dir, "autojump.txt"), backup_path: std.path.join(dir, "autojump.txt.bak") }
+}
+
+pub fn load(config: Config) -> Vec<Entry> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(config.data_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return load_backup(config) }
+    parse_database(raw)
+}
+
+fn load_backup(config: Config) -> Vec<Entry> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(config.backup_path) catch { std.sys.IoError { .. } => false }) { return Vec.new<Entry>() }
+    let raw = std.sys.Fs.read_text(config.backup_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return Vec.new<Entry>() }
+    let data = parse_database(raw)
+    let _ = std.sys.write_text(config.data_path, serialize_database(data.view_of())) catch { std.sys.IoError { .. } => () }
+    data
+}
+
+pub fn parse_database(raw: str) -> Vec<Entry> {
+    let data = Vec.new<Entry>()
+    for line in raw.lines() {
+        let fields = line.trim().split("\t")
+        if fields.len() != 2 { continue }
+        let weight = std.num.parse_f64(fields[0]) catch { std.Malformed { .. } => continue }
+        data.push(Entry { path: fields[1].clone(), weight })
+    }
+    data
+}
+
+pub fn serialize_database(data: [Entry]) -> str {
+    let out = ""
+    for e in data {
+        out.push(std.text.show(e.weight))
+        out.push("\t")
+        out.push(e.path)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn save(config: Config, data: [Entry]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(config.data_path) catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(config.data_path, std.bytes.of_str(serialize_database(data)))?
+    let _ = std.sys.Fs.copy_file(config.data_path, config.backup_path) catch { std.sys.IoError { .. } => 0u64 }
+}
+
+pub fn add_entry(move data: Vec<Entry>, path: str, weight: f64) -> (Vec<Entry>, Entry) needs { std.sys.Env } {
+    let clean = sanitize([path.clone()])[0].clone()
+    if clean == (std.sys.Env.var("HOME") ?? "") { return (data, Entry { path: clean, weight: 0.0 }) }
+    let out = Vec.new<Entry>()
+    let found = false
+    let next = weight
+    for item in data {
+        if item.path == clean {
+            next = std.f64.sqrt(item.weight * item.weight + weight * weight)
+            out.push(Entry { path: item.path.clone(), weight: next })
+            found = true
+        } else { out.push(item.clone()) }
+    }
+    if !found { out.push(Entry { path: clean.clone(), weight }) }
+    (out, Entry { path: clean, weight: next })
+}
+
+pub fn lower_score(data: [Entry], path: str, weight: f64) -> (Vec<Entry>, Entry) {
+    let out = Vec.new<Entry>()
+    let found = false
+    let result = Entry { path: path.clone(), weight: 0.0 }
+    for e in data {
+        if e.path == path {
+            result.weight = std.num.max(0.0, e.weight - weight)
+            out.push(Entry { path: e.path.clone(), weight: result.weight })
+            found = true
+        } else { out.push(e.clone()) }
+    }
+    if !found { out.push(result.clone()) }
+    (out, result)
+}
+
+fn clone_entries(entries: [Entry]) -> Vec<Entry> { let out = Vec.new<Entry>(); for e in entries { out.push(e.clone()) }; out }
+
+pub fn find_matches(entries: [Entry], needles: [str], check_entries: bool) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let sorted = Vec.new<Entry>()
+    for e in entries { sorted.push(e.clone()) }
+    // Stable ordering by descending weight, then descending path, as Python's reverse tuple key.
+    for i in 0..sorted.len() {
+        for j in 0..sorted.len().saturating_sub(1) {
+            if sorted[j].weight < sorted[j+1].weight || (sorted[j].weight == sorted[j+1].weight && sorted[j].path < sorted[j+1].path) {
+                let t = sorted[j].clone()
+                sorted[j] = sorted[j+1].clone()
+                sorted[j+1] = t
+            }
+        }
+    }
+    let ignore = detect_smartcase(needles)
+    let candidates = Vec.new<Entry>()
+    for e in sorted.view_of() { if consecutive_match(needles, e.path, ignore) { candidates.push(e.clone()) } }
+    if needles.len() > 0 {
+        let needle = needles[needles.len() - 1]
+        for e in sorted.view_of() {
+            let parts = e.path.split("/")
+            let end = if parts.len() == 0 { "" } else { parts[parts.len() - 1] }
+            if similarity(needle, end, ignore) >= 0.6 { candidates.push(e.clone()) }
+        }
+    }
+    for e in sorted.view_of() { if ordered_match(needles, e.path, ignore) { candidates.push(e.clone()) } }
+    let cwd = get_pwd()
+    let out = Vec.new<Entry>()
+    for e in candidates {
+        if e.path != cwd && (!check_entries || (std.sys.Fs.exists(e.path.clone()) catch { std.sys.IoError { .. } => false })) { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn handle_tab_completion(needle: str, entries: [Entry]) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let info = get_tab_entry_info(needle, "__")
+    if info.2 is .Some(path) { return path }
+    let tabneedle = info.0 ?? needle
+    let matches = find_matches(entries, [tabneedle.clone()], false)
+    if info.1 is .Some(index) {
+        if index == 0 || index > matches.len() { return "" }
+        return matches[index - 1].path.clone()
+    }
+    let out = ""
+    let count = std.num.min(9u64, matches.len())
+    for i in 0..count {
+        out.push(tabneedle)
+        out.push("__")
+        out.push(std.text.show(i + 1))
+        out.push("__")
+        out.push(matches[i].path)
+        out.push("\n")
+    }
+    out
+}
+
+fn fixed_two(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+pub fn print_stats(data: [Entry], config: Config, cwd: str) -> str {
+    let sorted = clone_entries(data)
+    for i in 0..sorted.len() {
+        for j in 0..sorted.len().saturating_sub(1) {
+            if sorted[j].weight > sorted[j+1].weight {
+                let tmp = sorted[j].clone()
+                sorted[j] = sorted[j+1].clone()
+                sorted[j+1] = tmp
+            }
+        }
+    }
+    let total = 0.0
+    let output = ""
+    for e in sorted { total += e.weight; output.push(print_entry(e)) }
+    output.push("________________________________________\n\n")
+    output.push("${total.to_i64()}:\t total weight\n${data.len()}:\t number of entries\n")
+    let current = 0.0
+    for e in data { if e.path == cwd { current = e.weight } }
+    output.push("${fixed_two(current)}:\t current directory weight\n\ndata:\t ${config.data_path}\n")
+    output
+}
+
+pub fn entry_text(e: Entry) -> str {
+    let out = ""
+    out.push(std.text.fmt_f64_fixed(e.weight, 1))
+    out.push(":\t")
+    out.push(e.path)
+    out
+}
+
+enum CliOption { Add, Increase, Decrease, Complete, Purge, Stat, Help, Version }
+
+struct CliArgs {
+    directories: Vec<str>
+    add: Option<str>
+    increase: Option<i64>
+    decrease: Option<i64>
+    complete: bool
+    purge: bool
+    stat: bool
+    help: bool
+    version: bool
+}
+
+enum CliError { Unknown(str), Missing(str), InvalidInteger(str, str), ExplicitArgument(str, str) }
+enum CliParse { Args(CliArgs), Error(CliError) }
+
+fn long_option(name: str) -> Option<CliOption> {
+    if name.is_empty() { return .None }
+    let found: Option<CliOption> = .None
+    let count = 0u64
+    if "add".starts_with(name) { found = .Some(.Add); count += 1 }
+    if "increase".starts_with(name) { found = .Some(.Increase); count += 1 }
+    if "decrease".starts_with(name) { found = .Some(.Decrease); count += 1 }
+    if "complete".starts_with(name) { found = .Some(.Complete); count += 1 }
+    if "purge".starts_with(name) { found = .Some(.Purge); count += 1 }
+    if "stat".starts_with(name) { found = .Some(.Stat); count += 1 }
+    if "help".starts_with(name) { found = .Some(.Help); count += 1 }
+    if "version".starts_with(name) { found = .Some(.Version); count += 1 }
+    if count == 1 { found } else { .None }
+}
+
+fn parse_i64_option(s: str) -> Option<i64> {
+    let text = s.trim()
+    if text.is_empty() { return .None }
+    let negative = text.starts_with("-")
+    let signed = negative || text.starts_with("+")
+    let start = if signed { 1u64 } else { 0u64 }
+    if start == text.len() { return .None }
+    let value = 0u64
+    let limit = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let previous_digit = false
+    for i in start..text.len() {
+        let byte = text.byte(i)
+        if byte == 95 {
+            if !previous_digit || i + 1 >= text.len() || text.byte(i + 1) < 48 || text.byte(i + 1) > 57 { return .None }
+            previous_digit = false
+            continue
+        }
+        if byte < 48 || byte > 57 { return .None }
+        let digit = (byte - 48).to_u64()
+        if value > (limit - digit) / 10 { return .None }
+        value = value * 10 + digit
+        previous_digit = true
+    }
+    if negative && value == 9223372036854775808u64 { .Some(-9223372036854775807i64 - 1i64) }
+    else if negative { .Some(-(value.to_i64())) }
+    else { .Some(value.to_i64()) }
+}
+
+fn valid_short_cluster(s: str) -> bool {
+    if s.len() < 3 || !s.starts_with("-") { return false }
+    for c in s[1..].chars() { if c != 104 && c != 118 && c != 115 { return false } }
+    true
+}
+
+fn cli_parse_error_usage() -> str {
+    "usage: autojump [-h] [-a DIRECTORY] [-i [WEIGHT]] [-d [WEIGHT]] [--complete]\n                [--purge] [-s] [-v]\n                [DIRECTORY [DIRECTORY ...]]"
+}
+
+fn parse_cli(args: [str]) -> CliParse {
+    let parsed = CliArgs { directories: Vec.new<str>(), add: .None, increase: .None, decrease: .None, complete: false, purge: false, stat: false, help: false, version: false }
+    let positional = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if positional {
+            parsed.directories.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            positional = true
+            i += 1
+            continue
+        }
+        if arg == "-h" { parsed.help = true; return .Args(parsed) }
+        if arg == "-v" { parsed.version = true; return .Args(parsed) }
+        if arg == "-s" { parsed.stat = true; i += 1; continue }
+        if arg.starts_with("--") {
+            let eq = find_idx(arg, "=")
+            let name = if eq is .Some(at) { arg[2..at] } else { arg[2..] }
+            let attached: Option<str> = if eq is .Some(at) { Option.Some(arg[at + 1..].clone()) } else { Option.None }
+            let Some(option) = long_option(name) else { return .Error(.Unknown(arg.clone())) }
+            match option {
+                .Help => { if attached is .Some(v) { return .Error(.ExplicitArgument("-h/--help", v)) }; parsed.help = true; return .Args(parsed) }
+                .Version => { if attached is .Some(v) { return .Error(.ExplicitArgument("-v/--version", v)) }; parsed.version = true; return .Args(parsed) }
+                .Stat => { if attached is .Some(v) { return .Error(.ExplicitArgument("-s/--stat", v)) }; parsed.stat = true; i += 1; continue }
+                .Complete => { if attached is .Some(v) { return .Error(.ExplicitArgument("--complete", v)) }; parsed.complete = true; i += 1; continue }
+                .Purge => { if attached is .Some(v) { return .Error(.ExplicitArgument("--purge", v)) }; parsed.purge = true; i += 1; continue }
+                .Add => {
+                    let value = if attached is .Some(v) { v } else if i + 1 < args.len() && args[i+1] != "--" && (!args[i+1].starts_with("-") || parse_i64_option(args[i+1]).is_some()) { i += 1; args[i].clone() } else { return .Error(.Missing("-a/--add")) }
+                    parsed.add = .Some(value)
+                }
+                .Increase => {
+                    let value = if attached is .Some(v) { match parse_i64_option(v) { .Some(n) => n, .None => return .Error(.InvalidInteger("-i/--increase", v)) } } else if i + 1 < args.len() && args[i+1] != "--" && (!args[i+1].starts_with("-") || parse_i64_option(args[i+1]).is_some()) { i += 1; match parse_i64_option(args[i]) { .Some(n) => n, .None => return .Error(.InvalidInteger("-i/--increase", args[i].clone())) } } else { 10 }
+                    parsed.increase = .Some(value)
+                }
+                .Decrease => {
+                    let value = if attached is .Some(v) { match parse_i64_option(v) { .Some(n) => n, .None => return .Error(.InvalidInteger("-d/--decrease", v)) } } else if i + 1 < args.len() && args[i+1] != "--" && (!args[i+1].starts_with("-") || parse_i64_option(args[i+1]).is_some()) { i += 1; match parse_i64_option(args[i]) { .Some(n) => n, .None => return .Error(.InvalidInteger("-d/--decrease", args[i].clone())) } } else { 15 }
+                    parsed.decrease = .Some(value)
+                }
+            }
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            if parse_i64_option(arg).is_some() {
+                parsed.directories.push(arg.clone())
+                i += 1
+                continue
+            }
+            let pos = 1u64
+            while pos < arg.len() {
+                let code = arg.byte(pos).to_u32()
+                if code == 104 { parsed.help = true; return .Args(parsed) }
+                if code == 118 { parsed.version = true; return .Args(parsed) }
+                if code == 115 { parsed.stat = true; pos += 1; continue }
+                if code == 97 {
+                    if pos + 1 < arg.len() {
+                        let raw = arg[pos + 1..].clone()
+                        let value = if raw.starts_with("=") { raw[1..].clone() } else { raw }
+                        parsed.add = .Some(value)
+                        pos = arg.len()
+                        continue
+                    }
+                    if i + 1 >= args.len() || args[i+1] == "--" || (args[i+1].starts_with("-") && parse_i64_option(args[i+1]).is_none()) { return .Error(.Missing("-a/--add")) }
+                    i += 1
+                    parsed.add = .Some(args[i].clone())
+                    pos = arg.len()
+                    continue
+                }
+                if code == 105 || code == 100 {
+                    let is_increase = code == 105
+                    let label = if is_increase { "-i/--increase" } else { "-d/--decrease" }
+                    let default = if is_increase { 10 } else { 15 }
+                    let value = if pos + 1 < arg.len() {
+                        let raw = arg[pos + 1..].clone()
+                        let raw = if raw.starts_with("=") { raw[1..].clone() } else { raw }
+                        match parse_i64_option(raw) { .Some(n) => n, .None => return .Error(.InvalidInteger(label, raw)) }
+                    } else if i + 1 < args.len() && args[i+1] != "--" && (!args[i+1].starts_with("-") || parse_i64_option(args[i+1]).is_some()) {
+                        i += 1
+                        match parse_i64_option(args[i]) { .Some(n) => n, .None => return .Error(.InvalidInteger(label, args[i].clone())) }
+                    } else { default }
+                    if is_increase { parsed.increase = .Some(value) } else { parsed.decrease = .Some(value) }
+                    pos = arg.len()
+                    continue
+                }
+                return .Error(.Unknown(arg.clone()))
+            }
+            i += 1
+            continue
+        }
+        parsed.directories.push(arg.clone())
+        i += 1
+    }
+    .Args(parsed)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let parsed = match parse_cli(args.view_of()) {
+        .Args(options) => options,
+        .Error(err) => {
+            std.sys.Stdio.eprintln(cli_parse_error_usage())
+            match err {
+                .Unknown(arg) => std.sys.Stdio.eprintln("autojump: error: unrecognized arguments: ${arg}"),
+                .Missing(option) => std.sys.Stdio.eprintln("autojump: error: argument ${option}: expected one argument"),
+                .InvalidInteger(option, value) => std.sys.Stdio.eprintln("autojump: error: argument ${option}: invalid int value: '${value}'"),
+                .ExplicitArgument(option, value) => std.sys.Stdio.eprintln("autojump: error: argument ${option}: ignored explicit argument '${value}'"),
+            }
+            return 2
+        }
+    }
+    if parsed.help {
+        std.sys.Stdio.write_out("usage: autojump [-h] [-a DIRECTORY] [-i [WEIGHT]] [-d [WEIGHT]] [--complete]\n                [--purge] [-s] [-v]\n                [DIRECTORY [DIRECTORY ...]]\n\nAutomatically jump to directory passed as an argument.\n\npositional arguments:\n  DIRECTORY             directory to jump to\n\noptional arguments:\n  -h, --help            show this help message and exit\n  -a DIRECTORY, --add DIRECTORY\n                        add path\n  -i [WEIGHT], --increase [WEIGHT]\n                        increase current directory weight\n  -d [WEIGHT], --decrease [WEIGHT]\n                        decrease current directory weight\n  --complete            used for tab completion\n  --purge               remove non-existent paths from database\n  -s, --stat            show database entries and their key weights\n  -v, --version         show version information\n\nPlease see autojump(1) man pages for full documentation.\n")?
+        return 0
+    }
+    if parsed.version { std.sys.Stdio.write_out("autojump v22.5.3\n")?; return 0 }
+    let sourced = std.sys.Env.var("AUTOJUMP_SOURCED") ?? ""
+    if sourced != "1" && std.os.target() != .Windows {
+        std.sys.Stdio.write_out("Please source the correct autojump file in your shell's\nstartup file. For more information, please reinstall autojump\nand read the post installation instructions.\n")?
+        return 1
+    }
+    let config = set_defaults()
+    let data = load(config)
+    let needles = parsed.directories
+    if parsed.add is .Some(path) && !path.is_empty() {
+        let (data, _) = add_entry(move data, path, 10.0)
+        save(config, data.view_of())?
+    } else if parsed.complete {
+        let needle = if needles.len() == 0 { "" } else { needles[0] }
+        std.sys.Stdio.write_out(handle_tab_completion(needle, data.view_of()))?
+    } else if parsed.decrease is .Some(decrease_amount) && decrease_amount != 0 {
+        let cwd = get_pwd()
+        let (data, e) = lower_score(data.view_of(), cwd, decrease_amount.to_f64())
+        save(config, data.view_of())?
+        std.sys.Stdio.write_out("${entry_text(e)}\n")?
+    } else if parsed.increase is .Some(increase_amount) && increase_amount != 0 {
+        let cwd = get_pwd()
+        let (data, e) = add_entry(move data, cwd, increase_amount.to_f64())
+        save(config, data.view_of())?
+        std.sys.Stdio.write_out("${entry_text(e)}\n")?
+    } else if parsed.purge {
+        let old = data.len()
+        let kept = Vec.new<Entry>()
+        for e in data { if std.sys.Fs.exists(e.path.clone()) catch { std.sys.IoError { .. } => false } { kept.push(e.clone()) } }
+        let removed = old - kept.len()
+        save(config, kept.view_of())?
+        std.sys.Stdio.write_out("Purged ${removed} entries.\n")?
+    } else if parsed.stat {
+        std.sys.Stdio.write_out(print_stats(data.view_of(), config, get_pwd()))?
+    } else {
+        if needles.len() == 0 {
+            let matches = find_matches(data.view_of(), [""], true)
+            if matches.len() > 0 { std.sys.Stdio.write_out("${matches[0].path}\n")? } else { std.sys.Stdio.write_out(".\n")? }
+        } else {
+            let jump_needles = sanitize(needles.view_of())
+            let info = get_tab_entry_info(jump_needles[0], "__")
+            if info.2 is .Some(path) { std.sys.Stdio.write_out("${path}\n")? }
+            else if info.1 is .Some(index) && index > 0 {
+                let search = [info.0 ?? ""]
+                let matches = find_matches(data.view_of(), search, true)
+                if index <= matches.len() { std.sys.Stdio.write_out("${matches[index - 1].path}\n")? } else { std.sys.Stdio.write_out(".\n")? }
+            } else {
+                let matches = find_matches(data.view_of(), jump_needles.view_of(), true)
+                if matches.len() > 0 { std.sys.Stdio.write_out("${matches[0].path}\n")? } else { std.sys.Stdio.write_out(".\n")? }
+            }
+        }
+    }
+    0
+}
+
+test "upstream anywhere matcher cases" {
+    let hay = Vec.new<Entry>()
+    hay.push(Entry { path: "/foo/bar/baz", weight: 10.0 })
+    hay.push(Entry { path: "/baz/foo/bar", weight: 10.0 })
+    hay.push(Entry { path: "/foo/baz", weight: 10.0 })
+    hay.push(Entry { path: "/中/zhong/国/guo", weight: 10.0 })
+    hay.push(Entry { path: "/is't/this/a/b*tchin/edge/case?", weight: 10.0 })
+    let a = match_anywhere(["bar"], hay.view_of(), false)
+    assert a.len() == 2 && a[0].path == "/foo/bar/baz" && a[1].path == "/baz/foo/bar"
+    let b = match_anywhere(["foo", "bar"], hay.view_of(), false)
+    assert b.len() == 2
+    assert match_anywhere(["baz", "bar"], hay.view_of(), false).len() == 1
+    assert match_anywhere(["中", "国"], hay.view_of(), false).len() == 1
+    assert match_anywhere(["bAz", "bAR"], hay.view_of(), true).len() == 1
+    assert match_anywhere(["this", "*"], hay.view_of(), false).len() == 1
+}
+
+test "upstream consecutive matcher cases" {
+    let hay = Vec.new<Entry>()
+    hay.push(Entry { path: "/foo/bar/baz", weight: 10.0 })
+    hay.push(Entry { path: "/baz/foo/bar", weight: 10.0 })
+    hay.push(Entry { path: "/foo/baz", weight: 10.0 })
+    hay.push(Entry { path: "/中/zhong/国/guo", weight: 10.0 })
+    hay.push(Entry { path: "/日/本", weight: 10.0 })
+    assert match_consecutive(["baz"], hay.view_of(), false).len() == 2
+    assert match_consecutive(["本"], hay.view_of(), false).len() == 1
+    assert match_consecutive(["bar", "baz"], hay.view_of(), false).len() == 1
+    assert match_consecutive(["foo", "bar"], hay.view_of(), false).len() == 1
+    assert match_consecutive(["国", "guo"], hay.view_of(), false).len() == 1
+    assert match_consecutive(["bar", "foo"], hay.view_of(), false).len() == 0
+    assert match_consecutive(["FoO", "bAR"], hay.view_of(), true).len() == 1
+}
+
+test "upstream windows matcher cases" {
+    let hay = Vec.new<Entry>()
+    hay.push(Entry { path: "C:\\foo\\bar\\baz", weight: 10.0 })
+    hay.push(Entry { path: "D:\\Program Files (x86)\\GIMP", weight: 10.0 })
+    hay.push(Entry { path: "C:\\Windows\\System32", weight: 10.0 })
+    assert match_anywhere(["foo", "baz"], hay.view_of(), false).len() == 1
+    assert match_anywhere(["program", "gimp"], hay.view_of(), true).len() == 1
+    assert match_anywhere(["win", "32"], hay.view_of(), true).len() == 1
+    assert match_consecutive(["gimp"], hay.view_of(), true).len() == 1
+}
+
+test "upstream utility iterator and tab cases" {
+    assert first(["a", "b"]) == .Some("a")
+    assert first([]) == .None
+    assert second(["a", "b"]) == .Some("b")
+    assert second(["a"]) == .None
+    assert last(["a", "b"]) == .Some("b")
+    assert last([]) == .None
+    assert take(1, ["a", "b", "c"]).len() == 1
+    assert take(4, ["a", "b", "c"]).len() == 3
+    assert take(10, []).len() == 0
+    assert get_tab_entry_info("foo__", "__") == (.Some("foo"), .None, .None)
+    assert get_tab_entry_info("foo__2", "__") == (.Some("foo"), .Some(2), .None)
+    assert get_tab_entry_info("foo__3__/foo/bar", "__") == (.Some("foo"), .Some(3), .Some("/foo/bar"))
+    assert get_tab_entry_info("gibberish content", "__") == (.None, .None, .None)
+    assert get_tab_entry_info("foo__22", "__") == (.Some("foo"), .Some(2), .None)
+    assert get_tab_entry_info("foo__bar__3", "__") == (.Some("foo"), .Some(3), .None)
+}
+
+test "database format and weight updates" {
+    let db = parse_database("10.0\t/a\n2.5\t/b\nnot-a-weight\t/c\nmalformed\n")
+    assert db.len() == 2
+    assert db[0].path == "/a" && db[0].weight == 10.0
+    assert serialize_database(db.view_of()) == "10.0\t/a\n2.5\t/b\n"
+    let next = Vec.new<Entry>()
+    next.push(Entry { path: "/work", weight: 10.0 })
+    let (up, entry) = lower_score(next.view_of(), "/work", 4.0)
+    assert entry.weight == 6.0 && up[0].weight == 6.0
+    let (down, cleared) = lower_score(up.view_of(), "/work", 8.0)
+    assert cleared.weight == 0.0 && down[0].weight == 0.0
+}
+
+test "sequence matcher fuzzy ratio cases" {
+    let hay = Vec.new<Entry>()
+    hay.push(Entry { path: "/a/abcd", weight: 4.0 })
+    hay.push(Entry { path: "/b/abce", weight: 3.0 })
+    hay.push(Entry { path: "/c/xyz", weight: 2.0 })
+    let got = match_fuzzy(["abcd"], hay.view_of(), false, 0.6)
+    assert got.len() == 2
+    assert got[0].path == "/a/abcd"
+    assert got[1].path == "/b/abce"
+}
+
+pub fn dictify(entries: [Entry]) -> Map<str, f64> {
+    let data = Map.new<str, f64>()
+    for e in entries { data.insert(e.path.clone(), e.weight) }
+    data
+}
+
+pub fn entriefy(data: Map<str, f64>) -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    for path in data.keys_view() {
+        if data.lookup(path.clone()) is .Some(weight) { out.push(Entry { path: path.clone(), weight }) }
+    }
+    out
+}
+
+pub fn purge_missing_paths(entries: [Entry]) -> Vec<Entry> needs { std.sys.Fs } {
+    let out = Vec.new<Entry>()
+    for e in entries {
+        if std.sys.Fs.exists(e.path.clone()) catch { std.sys.IoError { .. } => false } { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn print_entry(e: Entry) -> str { "${std.text.fmt_f64_fixed(e.weight, 1)}:\t${e.path}\n" }
+
+pub fn print_tab_menu(needle: str, entries: [Entry], separator: str) -> str {
+    let out = ""
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.push(needle)
+        out.push(separator)
+        out.push(std.text.show(i + 1))
+        out.push(separator)
+        out.push(e.path)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn is_autojump_sourced() -> bool needs { std.sys.Env } { (std.sys.Env.var("AUTOJUMP_SOURCED") ?? "") == "1" }
+pub fn is_windows() -> bool { std.os.target() == .Windows }
+pub fn is_osx() -> bool { std.os.target() == .MacOs }
+pub fn is_linux() -> bool { std.os.target() == .Linux }
+pub fn get_pwd() -> str needs { std.sys.Env, std.os.Libc } {
+    let fallback = std.sys.Env.var("PWD") ?? "."
+    std.os.physical_path(fallback.clone()) catch { std.os.Errno { .. } => fallback }
+}
+pub fn unico(s: str) -> str { s.clone() }
+pub fn encode_local(s: str) -> str { s.clone() }
+
+test "CLI parser handles option values and abbreviations" {
+    match parse_cli(["--ad=/tmp/one", "--in=5", "-d2", "--sta", "first", "--", "-literal"]) {
+        .Args(options) => {
+            assert options.add == .Some("/tmp/one")
+            assert options.increase == .Some(5)
+            assert options.decrease == .Some(2)
+            assert options.stat
+            assert options.directories.len() == 2
+            assert options.directories[0] == "first"
+            assert options.directories[1] == "-literal"
+        }
+        .Error(_) => assert false
+    }
+}
+
+test "CLI parser handles defaults clusters and operation flags" {
+    match parse_cli(["-sv"]) {
+        .Args(options) => assert options.version && options.stat,
+        .Error(_) => assert false
+    }
+    match parse_cli(["-i", "-3", "-d", "--complete"]) {
+        .Args(options) => {
+            assert options.increase == .Some(-3)
+            assert options.decrease == .Some(15)
+            assert options.complete
+        }
+        .Error(_) => assert false
+    }
+}
+
+test "CLI parser rejects unknown and non-integer options" {
+    match parse_cli(["--definitely-unknown"]) {
+        .Error(.Unknown(value)) => assert value == "--definitely-unknown",
+        _ => assert false
+    }
+    match parse_cli(["-i", "1.5"]) {
+        .Error(.InvalidInteger(_, value)) => assert value == "1.5",
+        _ => assert false
+    }
+    match parse_cli(["--stat=yes"]) {
+        .Error(.ExplicitArgument(_, value)) => assert value == "yes",
+        _ => assert false
+    }
+    match parse_cli(["-a", "-5"]) {
+        .Args(options) => assert options.add == .Some("-5"),
+        .Error(_) => assert false
+    }
+    match parse_cli(["--increase= +1_0 ", "-2"]) {
+        .Args(options) => {
+            assert options.increase == .Some(10)
+            assert options.directories.len() == 1 && options.directories[0] == "-2"
+        }
+        .Error(_) => assert false
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "autojump"
+    version: "0.1.0"
+    entry: "autojump.main"
+    ffi: .Some { value: Ffi {} }
+}
